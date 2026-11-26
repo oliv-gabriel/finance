@@ -1,5 +1,10 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { getAccountBillingCycle, getInvoiceReferenceForCardReminder } from "@/lib/billingCycles";
+import type { Prisma } from "@prisma/client";
+
+type BillWithAccount = Prisma.TransactionGetPayload<{ include: { account: true } }>;
+type CardReminder = { name: string; event: string; amount: number };
 
 export async function GET(req: Request) {
   // Verificação de segurança (Authorization: Bearer <CRON_SECRET>)
@@ -50,10 +55,49 @@ export async function GET(req: Request) {
       return res.ok;
     };
 
-    const buildBillsMessage = (userName: string | null, bills: any[]) => {
+    const getCardReminders = async (userId?: string): Promise<CardReminder[]> => {
+      const day = today.getDate();
+      const cards = await prisma.account.findMany({
+        where: {
+          ...(userId ? { userId } : {}),
+          type: "CARTAO",
+          OR: [{ closingDay: day }, { dueDay: day }],
+        },
+        select: { id: true, name: true, type: true, closingDay: true, dueDay: true },
+      });
+
+      const reminders = await Promise.all(cards.map(async (card) => {
+        const closesToday = card.closingDay === day;
+        const isDueToday = card.dueDay === day;
+        const invoiceReference = getInvoiceReferenceForCardReminder(card, today);
+        const { startDate, endDate } = getAccountBillingCycle(card, invoiceReference.month, invoiceReference.year);
+        const pending = await prisma.transaction.aggregate({
+          where: {
+            ...(userId ? { userId } : {}),
+            accountId: card.id,
+            type: "EXPENSE",
+            paid: false,
+            date: { gte: startDate, lte: endDate },
+          },
+          _sum: { amount: true },
+        });
+        const amount = Number(pending._sum.amount ?? 0);
+
+        if (amount <= 0) return null;
+        return {
+          name: card.name,
+          event: closesToday && isDueToday ? "fecha e vence hoje" : closesToday ? "fecha hoje" : "vence hoje",
+          amount,
+        };
+      }));
+
+      return reminders.filter((reminder): reminder is CardReminder => reminder !== null);
+    };
+
+    const buildBillsMessage = (userName: string | null, bills: BillWithAccount[], cardReminders: CardReminder[]) => {
       const userGreeting = userName ? ` - ${userName}` : "";
 
-      if (bills.length === 0) {
+      if (bills.length === 0 && cardReminders.length === 0) {
         return `🎉 *Lembrete Financeiro${userGreeting}*\n\nNenhuma conta pendente ou atrasada para hoje! Pode relaxar. 😎`;
       }
 
@@ -99,6 +143,15 @@ export async function GET(req: Request) {
         message += `\n`;
       }
 
+      if (cardReminders.length > 0) {
+        message += `💳 *Faturas de Cartão:*\n`;
+        cardReminders.forEach((card) => {
+          const amount = card.amount.toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
+          message += `• ${card.name} ${card.event}: ${amount}\n`;
+        });
+        message += `\n`;
+      }
+
       message += `Acesse o painel para dar baixa! 🚀`;
       return message;
     };
@@ -110,19 +163,23 @@ export async function GET(req: Request) {
       for (const user of usersWithTelegram) {
         if (!user.telegramChatId) continue;
 
-        // Busca todas as despesas não pagas até o fim do dia de hoje (contas correntes, cartões ou sem conta)
-        const userPendingBills = await prisma.transaction.findMany({
-          where: {
-            userId: user.id,
-            type: "EXPENSE",
-            paid: false,
-            date: { lte: endOfToday },
-          },
-          include: { account: true },
-          orderBy: { date: "asc" },
-        });
+        // Compras no cartão são quitadas pela fatura, não individualmente.
+        const [userPendingBills, cardReminders] = await Promise.all([
+          prisma.transaction.findMany({
+            where: {
+              userId: user.id,
+              type: "EXPENSE",
+              paid: false,
+              date: { lte: endOfToday },
+              account: { type: "CONTA" },
+            },
+            include: { account: true },
+            orderBy: { date: "asc" },
+          }),
+          getCardReminders(user.id),
+        ]);
 
-        const msg = buildBillsMessage(user.name, userPendingBills);
+        const msg = buildBillsMessage(user.name, userPendingBills, cardReminders);
         if (msg) {
           const success = await sendTelegramMessage(user.telegramChatId, msg);
           if (success) sentCount++;
@@ -130,17 +187,21 @@ export async function GET(req: Request) {
       }
     } else if (process.env.TELEGRAM_CHAT_ID) {
       // 3. Fallback legado global
-      const pendingBills = await prisma.transaction.findMany({
-        where: {
-          type: "EXPENSE",
-          paid: false,
-          date: { lte: endOfToday },
-        },
-        include: { account: true },
-        orderBy: { date: "asc" },
-      });
+      const [pendingBills, cardReminders] = await Promise.all([
+        prisma.transaction.findMany({
+          where: {
+            type: "EXPENSE",
+            paid: false,
+            date: { lte: endOfToday },
+            account: { type: "CONTA" },
+          },
+          include: { account: true },
+          orderBy: { date: "asc" },
+        }),
+        getCardReminders(),
+      ]);
 
-      const msg = buildBillsMessage("Geral", pendingBills);
+      const msg = buildBillsMessage("Geral", pendingBills, cardReminders);
       if (msg) {
         const success = await sendTelegramMessage(process.env.TELEGRAM_CHAT_ID, msg);
         if (success) sentCount++;

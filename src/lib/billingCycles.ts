@@ -7,6 +7,14 @@ interface AccountLike {
     dueDay?: number | null;
 }
 
+export function getInvoiceReferenceForCardReminder(account: AccountLike, today: Date) {
+    const closesToday = account.closingDay === today.getDate();
+    const isDueToday = account.dueDay === today.getDate();
+    const dueMonthOffset = closesToday && !isDueToday && account.dueDay && account.closingDay && account.dueDay <= account.closingDay ? 1 : 0;
+    const invoiceDate = new Date(today.getFullYear(), today.getMonth() + dueMonthOffset, 1);
+    return { month: invoiceDate.getMonth() + 1, year: invoiceDate.getFullYear() };
+}
+
 export function getAccountBillingCycle(account: AccountLike, month: number, year: number) {
     if (account && account.type === "CARTAO" && account.closingDay && account.closingDay > 0 && account.closingDay <= 31) {
         // No sistema financeiro brasileiro, a fatura é referenciada pelo seu mês de VENCIMENTO.
